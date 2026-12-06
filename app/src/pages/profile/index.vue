@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue';
 import { onShow } from '@dcloudio/uni-app';
-import { categories, yuanToCents, type BudgetSnapshot, type Category, type Identity, type NotificationPreferences } from '@bossok/contracts';
+import { categories, defaultDailyCategories, yuanToCents, type BudgetInput, type BudgetSnapshot, type Category, type Identity, type NotificationPreferences } from '@bossok/contracts';
 import { currentUser, identity, sessionToken, spending, notifications, enableDevicePush,refreshDevicePush,openPendingPushMessage } from '../../application';
+import {notificationPermission,nativePushAvailable} from '../../platform/push';
+import { RequestError } from '../../shared/http';
 const user = ref<Identity | null>(null), username = ref(''), password = ref(''), code = ref('');
 const budget = ref<BudgetSnapshot | null>(null), daily = ref(''), monthly = ref(''), reason = ref('');
-import {notificationPermission,nativePushAvailable} from '../../platform/push';
 const preferences=ref<NotificationPreferences|null>(null),permission=ref('');
 async function loadNotifications() {preferences.value=await notifications.preferences(sessionToken());permission.value=notificationPermission();}
 async function togglePush() {preferences.value=await notifications.savePreferences(sessionToken(),!preferences.value!.pushEnabled);await refreshDevicePush().catch(()=>{});message.value='提醒偏好已保存，应用内消息始终保留';}
@@ -13,9 +14,44 @@ function openSettings() {uni.openAppAuthorizeSetting({});}
 async function retryNotifications() {await notifications.retry(sessionToken());message.value='已请求重试失败通知';}
 async function enablePush() {await enableDevicePush();await loadNotifications();message.value='本机已登记；系统权限、厂商通道及后台限制仍影响到达';}
 const selected = ref<Category[]>([]);
-async function loadBudget() { budget.value = await spending.budget(sessionToken()); selected.value = budget.value.history.filter(v => v.kind === 'daily').slice(-1)[0]?.categories ?? categories.filter(c => c !== '生活缴费'); }
+const pendingBudget = ref<BudgetInput | null>(null);
+function budgetRequestKey() { return `budget-pending-${user.value!.id}`; }
+async function loadBudget() {
+  budget.value = await spending.budget(sessionToken());
+  selected.value = budget.value.history.filter(v => v.kind === 'daily').slice(-1)[0]?.categories ?? defaultDailyCategories;
+  pendingBudget.value = user.value?.role === 'approver' ? uni.getStorageSync(budgetRequestKey()) || null : null;
+  if (pendingBudget.value) {
+    const saved = pendingBudget.value;
+    daily.value = saved.daily === undefined ? '' : (saved.daily / 100).toFixed(2);
+    monthly.value = saved.monthly === undefined ? '' : (saved.monthly / 100).toFixed(2);
+    selected.value = saved.dailyCategories ?? selected.value;
+    reason.value = saved.reason;
+  }
+}
 async function saveBudget() {
-  budget.value = await spending.saveBudget(sessionToken(), { ...(daily.value ? { daily: yuanToCents(daily.value) } : {}), ...(monthly.value ? { monthly: yuanToCents(monthly.value) } : {}), dailyCategories: selected.value, reason: reason.value });
+  const key = budgetRequestKey();
+  if (!pendingBudget.value) {
+    const body: BudgetInput = {
+      ...(daily.value ? { daily: yuanToCents(daily.value) } : {}),
+      ...(monthly.value ? { monthly: yuanToCents(monthly.value) } : {}),
+      dailyCategories: selected.value, reason: reason.value,
+      requestId: `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    };
+    uni.setStorageSync(key, body);
+    pendingBudget.value = body;
+  }
+  try {
+    budget.value = await spending.saveBudget(sessionToken(), pendingBudget.value);
+  } catch (error) {
+    if (error instanceof RequestError && [400, 409].includes(error.statusCode)) {
+      uni.removeStorageSync(key);
+      pendingBudget.value = null;
+    }
+    throw error;
+  }
+  uni.removeStorageSync(key);
+  pendingBudget.value = null;
+  selected.value = budget.value.history.filter(v => v.kind === 'daily').slice(-1)[0]?.categories ?? defaultDailyCategories;
   daily.value = ''; monthly.value = ''; reason.value = ''; message.value = '预算已保存，具体生效日期见下方历史';
 }
 const accepted = ref(false), busy = ref(false), message = ref('');
@@ -29,6 +65,7 @@ async function refresh() { user.value = null; budget.value = null; preferences.v
 onShow(() => { void run(refresh); });
 async function login() {
   const result = await identity.login(username.value, password.value);
+  daily.value = ''; monthly.value = ''; reason.value = ''; pendingBudget.value = null;
   uni.setStorageSync('session', result.token); password.value = ''; user.value = result.user; if (user.value.relationshipId) {await loadBudget();await loadNotifications();await refreshDevicePush().catch(()=>{message.value='登录成功；本机推送暂不可用，请检查提醒配置';});openPendingPushMessage();}
 }
 async function logout() { await identity.logout(sessionToken()); uni.removeStorageSync('session'); user.value = null; code.value = ''; }
@@ -63,7 +100,7 @@ async function bind() { user.value = await identity.bind(sessionToken(), code.va
       <template v-if="user.relationshipId && budget">
         <view class="section-head"><text class="section-title">预算约定</text><text v-if="user.role !== 'approver'" class="tag">只读</text></view>
         <view class="card"><view class="row"><view class="cat-icon"><image class="icon" src="/static/icons/wallet.svg" /></view><view class="grow"><text class="row-title">日额度与月预算</text><text class="caption">首月不折算，下月沿用，不结转</text></view></view><view class="stats"><view class="stat"><text class="stat-label">当前日额度</text><text class="stat-value">{{ budget.daily ? '¥'+(budget.daily.amount/100).toFixed(2) : '未设置' }}</text></view><view class="stat"><text class="stat-label">当前月预算</text><text class="stat-value">{{ budget.monthly ? '¥'+(budget.monthly.amount/100).toFixed(2) : '未设置' }}</text></view></view>
-          <template v-if="user.role === 'approver'"><text class="field-label">日额度（元）</text><input class="input" v-model="daily" aria-label="日额度" placeholder="留空保留当前额度" type="digit" :disabled="busy" /><text class="field-label">月预算（元）</text><input class="input" v-model="monthly" aria-label="月预算" placeholder="留空保留当前预算" type="digit" :disabled="busy" /><text class="field-label">计入日额度的分类</text><text class="caption">全部分类均计入月预算</text><checkbox-group class="checkbox-group" @change="selected = $event.detail.value as Category[]"><label class="checkbox-label" v-for="c in categories" :key="c"><checkbox class="checkbox" :value="c" :checked="selected.includes(c)" color="#1f5c46" :disabled="busy" />{{ c }}</label></checkbox-group><text class="field-label">调整原因<text class="required">*</text></text><input class="input" v-model="reason" aria-label="修改原因" placeholder="说说这次调整的原因" maxlength="300" :disabled="busy" /><text class="caption">首次当日生效；日额度及分类后续调整次日生效；月预算立即生效。</text><button role="button" class="btn primary" :disabled="busy" @click="run(saveBudget)">保存预算</button></template>
+          <template v-if="user.role === 'approver'"><text class="field-label">日额度（元）</text><input class="input" v-model="daily" aria-label="日额度" placeholder="留空保留当前额度" type="digit" :disabled="busy || !!pendingBudget" /><text class="field-label">月预算（元）</text><input class="input" v-model="monthly" aria-label="月预算" placeholder="留空保留当前预算" type="digit" :disabled="busy || !!pendingBudget" /><text class="field-label">计入日额度的分类</text><text class="caption">全部分类均计入月预算</text><checkbox-group class="checkbox-group" @change="selected = $event.detail.value as Category[]"><label class="checkbox-label" v-for="c in categories" :key="c"><checkbox class="checkbox" :value="c" :checked="selected.includes(c)" color="#1f5c46" :disabled="busy || !!pendingBudget" />{{ c }}</label></checkbox-group><text class="field-label">调整原因<text class="required">*</text></text><input class="input" v-model="reason" aria-label="修改原因" placeholder="说说这次调整的原因" maxlength="300" :disabled="busy || !!pendingBudget" /><text class="caption">首次当日生效；日额度及分类后续调整次日生效；月预算立即生效。</text><text v-if="pendingBudget" class="caption">保存结果待确认，请重试同一请求。</text><button role="button" class="btn primary" :disabled="busy" @click="run(saveBudget)">{{ pendingBudget ? '重试保存预算' : '保存预算' }}</button></template>
         </view>
         <view class="section-head"><text class="section-title">预算调整记录</text></view><view class="card"><text v-if="!budget.history.length" class="description">还没有预算调整记录</text><view v-for="v in budget.history" :key="v.id" class="history-item"><view class="row between"><text class="row-title">{{ v.kind === 'daily' ? '日额度' : '月预算' }}</text><text class="number">¥{{ (v.amount/100).toFixed(2) }}</text></view><text class="caption">{{ v.effectiveDate }} 生效 · {{ v.reason }}</text><text v-if="v.kind === 'daily'" class="caption">计日分类：{{ v.categories.join('、') || '无' }}</text><text class="caption">{{ new Date(v.createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) }} 上海时间</text></view></view>
       </template>

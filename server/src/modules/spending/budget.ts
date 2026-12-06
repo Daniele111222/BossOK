@@ -1,5 +1,5 @@
 import type { Database } from '../../infrastructure/database/index.js';
-import { defaultDailyCategories, type BudgetSnapshot, type BudgetVersion } from '@bossok/contracts';
+import { defaultDailyCategories, type BudgetInput, type BudgetSnapshot, type BudgetVersion } from '@bossok/contracts';
 import { HttpError } from '../../http/errors.js';
 export function businessDate(timestamp: number) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(timestamp);
@@ -20,9 +20,30 @@ export function createBudgets(db: Database, now: () => number) {
     const startDate = versions.find(v => v.kind === 'daily')?.effectiveDate ?? null;
     return { date, startDate, daily, monthly: startDate && date >= startDate ? monthly : null, history: versions };
   }
-  function save(relationshipId: string, userId: string, body: { daily?: number; monthly?: number; dailyCategories?: readonly string[]; reason: string }) {
-    return db.transaction(async () => {
+  async function dailyVersions(relationshipId: string, first: string, end: string) {
+    const rows = await db.all(`
+      (SELECT id, amount, categories, effective_date FROM budget_versions
+       WHERE relationship_id=$1 AND kind='daily' AND effective_date<$2
+       ORDER BY effective_date DESC,id DESC LIMIT 1)
+      UNION ALL
+      SELECT id, amount, categories, effective_date FROM budget_versions
+      WHERE relationship_id=$1 AND kind='daily' AND effective_date>=$2 AND effective_date<$3
+      ORDER BY effective_date,id
+    `, relationshipId, first, end) as { amount: number; categories: string; effective_date: string }[];
+    return rows.map(row => ({ amount: row.amount, categories: JSON.parse(row.categories) as BudgetVersion['categories'], effectiveDate: row.effective_date }));
+  }
+  function save(relationshipId: string, userId: string, body: BudgetInput) {
+    return db.transaction(relationshipId, async () => {
       const today = businessDate(now()), current = await snapshot(relationshipId, today);
+      if (body.requestId) {
+        const input = JSON.stringify({ daily: body.daily, monthly: body.monthly, dailyCategories: body.dailyCategories, reason: body.reason });
+        const previous = await db.one('SELECT input FROM budget_save_requests WHERE relationship_id=$1 AND request_id=$2', relationshipId, body.requestId) as { input: string } | undefined;
+        if (previous) {
+          if (previous.input !== input) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', '请求标识已用于其他预算设置');
+          return { budget: current, saved: false };
+        }
+        await db.run('INSERT INTO budget_save_requests(relationship_id,request_id,input) VALUES($1,$2,$3)', relationshipId, body.requestId, input);
+      }
       if (!body.reason.trim()) throw new HttpError(400, 'INVALID_REQUEST', '请填写设置或修改原因');
       if (!current.startDate && (!body.daily || !body.monthly)) throw new HttpError(400, 'INVALID_REQUEST', '首次请同时设置日额度和月预算');
       const insert = 'INSERT INTO budget_versions(relationship_id,kind,amount,categories,effective_date,reason,created_by,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)';
@@ -33,8 +54,8 @@ export function createBudgets(db: Database, now: () => number) {
         await db.run(insert, relationshipId, 'daily', body.daily ?? scheduled!.amount, JSON.stringify(body.dailyCategories ?? scheduled?.categories ?? defaultDailyCategories), effective, body.reason, userId, now());
       }
       if (body.monthly !== undefined) await db.run(insert, relationshipId, 'monthly', body.monthly, '[]', today, body.reason, userId, now());
-      return snapshot(relationshipId, today);
+      return { budget: await snapshot(relationshipId, today), saved: true };
     });
   }
-  return { snapshot, save };
+  return { snapshot, dailyVersions, save };
 }

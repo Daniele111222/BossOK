@@ -19,11 +19,14 @@ export function registerSpending(app: FastifyInstance, db: Database, identity: I
     const actor=await identity.member(request);validDate(`${request.query.month}-01`,businessDate(now()));
     return ledger.summary(actor.relationshipId,request.query.month);
   });
+  async function checkThresholds(relationshipId: string, dates: string[]) {
+    const recipients = [await identity.recipient(relationshipId, 'applicant'), await identity.recipient(relationshipId, 'approver')];
+    for (const date of new Set(dates)) await notifications.thresholds(recipients, date, await ledger.balances(relationshipId, date));
+  }
   function mutate<T>(relationshipId:string,dates:string[],action:()=>Promise<T>):Promise<T> {
-    return db.transaction(async () =>{
+    return db.transaction(relationshipId, async () =>{
       const result=await action();
-      const recipients=[await identity.recipient(relationshipId,'applicant'),await identity.recipient(relationshipId,'approver')];
-      for(const date of new Set(dates)) await notifications.thresholds(recipients,date,await ledger.balances(relationshipId,date));
+      await checkThresholds(relationshipId, dates);
       return result;
     });
   }
@@ -61,7 +64,7 @@ export function registerSpending(app: FastifyInstance, db: Database, identity: I
       const actor = await identity.member(request, 'applicant');
       if ('spentOn' in request.body) validDate(request.body.spentOn, businessDate(now()));
       if ('refundedOn' in request.body) validDate(request.body.refundedOn, businessDate(now()));
-      return db.transaction(async () => {
+      return db.transaction(actor.relationshipId, async () => {
         const before=await ledger.get(actor.relationshipId,request.params.id);
         return mutate(actor.relationshipId,[before.spentOn,...('spentOn' in request.body?[request.body.spentOn]:[])],()=>ledger.change(actor.relationshipId, actor.id, request.params.id, kind, request.body));
       });
@@ -92,6 +95,10 @@ export function registerSpending(app: FastifyInstance, db: Database, identity: I
   });
   app.post<{ Body: BudgetInput }>('/api/budget', { schema: { body: budgetBodySchema, response: { 200: budgetSnapshotSchema } } }, async request => {
     const actor = await identity.member(request, 'approver');
-    return mutate(actor.relationshipId,[businessDate(now())],()=>budgets.save(actor.relationshipId, actor.id, request.body));
+    return db.transaction(actor.relationshipId, async () => {
+      const { budget, saved } = await budgets.save(actor.relationshipId, actor.id, request.body);
+      if (saved) await checkThresholds(actor.relationshipId, [budget.date]);
+      return budget;
+    });
   });
 }

@@ -9,7 +9,7 @@ const select = 'SELECT id,request_id AS "requestId",amount,category,spent_on AS 
 const canonical = (body: object) => JSON.stringify(Object.entries(body).sort(([a],[b]) => a.localeCompare(b)));
 export function createApprovals(db: Database, ledger: ReturnType<typeof createLedger>, notify: (relationshipId: string, role: Role, id: string, title: string) => Promise<string>, now: () => number) {
   function expire(relationshipId: string) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       const rows = await db.all(`${select} WHERE relationship_id=$1 AND spent_on<$2 AND (status='pending' OR (status='approved' AND kind='purchase'))`, relationshipId, businessDate(now())) as Approval[];
       for (const row of rows) {
         await db.run("UPDATE approvals SET expired_from=status,status='expired' WHERE id=$1", row.id);
@@ -30,7 +30,7 @@ export function createApprovals(db: Database, ledger: ReturnType<typeof createLe
     return { balances, dailyOver: balances.budget.daily.categories.includes(body.category) ? Math.max(0,body.amount-balances.dailyAvailable!) : 0, monthlyOver: Math.max(0,body.amount-balances.monthlyAvailable!) };
   }
   function create(relationshipId: string, userId: string, body: ApprovalInput) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       await expire(relationshipId);
       const existing = await db.one('SELECT id,input FROM approvals WHERE user_id=$1 AND request_id=$2', userId, body.requestId) as { id: string; input: string } | undefined;
       if (existing) {
@@ -48,7 +48,7 @@ export function createApprovals(db: Database, ledger: ReturnType<typeof createLe
     });
   }
   function act(relationshipId: string, userId: string, role: Role, id: string, body: ApprovalAction) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       await expire(relationshipId);
       const before = await get(relationshipId,id);
       if ((body.action === 'withdraw' ? 'applicant' : 'approver') !== role) throw new HttpError(403,'FORBIDDEN','当前角色不能执行该操作');
@@ -82,7 +82,7 @@ export function createApprovals(db: Database, ledger: ReturnType<typeof createLe
     return { approval, history, expense: approval.expenseId ? await ledger.get(relationshipId,approval.expenseId) : null, ...projection };
   }
   function consume(relationshipId: string, userId: string, id: string, body: ConfirmInput | CancelInput, action: 'confirm' | 'cancel') {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       await expire(relationshipId);
       const before = await get(relationshipId,id);
       if (!await db.one('SELECT 1 FROM approvals WHERE id=$1 AND user_id=$2', id, userId)) throw new HttpError(403,'FORBIDDEN','仅申请本人可确认或取消');
@@ -110,7 +110,7 @@ export function createApprovals(db: Database, ledger: ReturnType<typeof createLe
     });
   }
   function supplement(relationshipId: string, userId: string, expenseId: string, body: ExpenseChangeInput) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       await expire(relationshipId);
       const previous = await db.one('SELECT id,input FROM approvals WHERE user_id=$1 AND request_id=$2', userId, body.requestId) as { id: string; input: string } | undefined;
       const input = canonical({ ...body,expenseId });

@@ -80,12 +80,14 @@ export type Category = typeof categories[number];
 export const defaultDailyCategories: Category[] = categories.filter(c => c !== '生活缴费');
 export interface BudgetVersion { id: number; kind: 'daily' | 'monthly'; amount: number; categories: Category[]; effectiveDate: string; reason: string; createdAt: number }
 export interface BudgetSnapshot { date: string; startDate: string | null; daily: BudgetVersion | null; monthly: BudgetVersion | null; history: BudgetVersion[] }
-export interface BudgetInput { daily?: number; monthly?: number; dailyCategories?: Category[]; reason: string }
+export interface BudgetInput { daily?: number; monthly?: number; dailyCategories?: Category[]; reason: string; requestId?: string }
 export const amountSchema = { type: 'integer', minimum: 1, maximum: 100000000 } as const;
 export const dateSchema = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' } as const;
+const requestIdSchema = { type: 'string', minLength: 8, maxLength: 80, pattern: '^[a-zA-Z0-9_-]+$' } as const;
 export const budgetBodySchema = {
-  type: 'object', additionalProperties: false, required: ['reason'], minProperties: 2,
-  properties: { daily: amountSchema, monthly: amountSchema, dailyCategories: { type: 'array', uniqueItems: true, maxItems: 6, items: { enum: categories } }, reason: { type: 'string', minLength: 1, maxLength: 300 } }
+  type: 'object', additionalProperties: false, required: ['reason'],
+  anyOf: [{ required: ['daily'] }, { required: ['monthly'] }, { required: ['dailyCategories'] }],
+  properties: { daily: amountSchema, monthly: amountSchema, dailyCategories: { type: 'array', uniqueItems: true, maxItems: 6, items: { enum: categories } }, reason: { type: 'string', minLength: 1, maxLength: 300 }, requestId: requestIdSchema }
 } as const;
 export function isBudgetVersion(value: unknown): value is BudgetVersion {
   const v = value as BudgetVersion | null;
@@ -119,7 +121,7 @@ export interface LedgerPage { records: Expense[]; totalAmount: number; total: nu
 export interface Balances { budget: BudgetSnapshot; dailySpent: number; monthlySpent: number; dailyRemaining: number | null; monthlyRemaining: number | null; dailyCommitted: number; monthlyCommitted: number; dailyAvailable: number | null; monthlyAvailable: number | null }
 export const expenseBodySchema = {
   type: 'object', additionalProperties: false, required: ['requestId', 'amount', 'category', 'spentOn', 'note'],
-  properties: { requestId: { type: 'string', minLength: 8, maxLength: 80, pattern: '^[a-zA-Z0-9_-]+$' }, amount: amountSchema, category: { enum: categories }, spentOn: dateSchema, note: { type: 'string', maxLength: 500 } }
+  properties: { requestId: requestIdSchema, amount: amountSchema, category: { enum: categories }, spentOn: dateSchema, note: { type: 'string', maxLength: 500 } }
 } as const;
 export const expenseSchema = { type: 'object', additionalProperties: false,
   required: [...expenseBodySchema.required, 'id', 'createdAt', 'budgetApplicable', 'unapproved', 'version', 'deletedAt', 'refunded', 'approvalId', 'unapprovedAmount'],

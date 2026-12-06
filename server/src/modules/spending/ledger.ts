@@ -4,6 +4,7 @@ import type { Database } from '../../infrastructure/database/index.js';
 import type { Expense, ExpenseInput, ExpenseChangeInput, ExpenseEditInput, RefundInput, ExpenseChange, Balances, Category, MonthlySummary } from '@bossok/contracts';
 import { HttpError } from '../../http/errors.js';
 import { createBudgets, businessDate } from './budget.js';
+const netAmount = 'amount-COALESCE((SELECT sum(refund_amount) FROM expense_changes WHERE expense_id=expenses.id),0)';
 const select = 'SELECT id,request_id AS "requestId",amount,category,spent_on AS "spentOn",note,created_at AS "createdAt",budget_applicable AS "budgetApplicable",unapproved,approval_id AS "approvalId",CASE WHEN approval_id IS NOT NULL THEN CASE WHEN unapproved=1 THEN GREATEST(0,amount-COALESCE((SELECT sum(amount) FROM approval_credits WHERE expense_id=expenses.id AND spent_on=expenses.spent_on),0)) ELSE 0 END ELSE CASE WHEN unapproved=1 THEN amount ELSE 0 END END AS "unapprovedAmount",version,deleted_at AS "deletedAt",COALESCE((SELECT sum(refund_amount) FROM expense_changes WHERE expense_id=expenses.id),0) AS refunded FROM expenses';
 function dto(row: Expense, startDate: string | null): Expense {
   // 首次预算当日生效，也覆盖设置前录入的同日消费。
@@ -11,32 +12,59 @@ function dto(row: Expense, startDate: string | null): Expense {
 }
 export function createLedger(db: Database, budgets: ReturnType<typeof createBudgets>, now: () => number) {
   async function netEntries(relationshipId: string, month: string, startDate: string | null) {
-    return await db.all('SELECT amount-COALESCE((SELECT sum(refund_amount) FROM expense_changes WHERE expense_id=expenses.id),0) AS amount,category,spent_on FROM expenses WHERE deleted_at IS NULL AND relationship_id=$1 AND substr(spent_on,1,7)=$2 AND spent_on>=$3', relationshipId, month, startDate ?? '9999-12-31') as {amount: number;category: Category;spent_on: string}[];
+    return await db.all(`SELECT ${netAmount} AS amount,category,spent_on FROM expenses WHERE deleted_at IS NULL AND relationship_id=$1 AND substr(spent_on,1,7)=$2 AND spent_on>=$3`, relationshipId, month, startDate ?? '9999-12-31') as {amount: number;category: Category;spent_on: string}[];
   }
   async function summary(relationshipId: string, month: string): Promise<MonthlySummary> {
     const today = businessDate(now()), first = `${month}-01`;
-    const start = (await budgets.snapshot(relationshipId,today)).startDate;
-    const rows = (await netEntries(relationshipId,month,start)).filter(r => r.spent_on < today);
+    const nextMonth = new Date(`${first}T00:00:00Z`);
+    nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+    const nextMonthStart = nextMonth.toISOString().slice(0,10);
+    const end = today < nextMonthStart ? today : nextMonthStart;
     const result: MonthlySummary = {month, startDate:null, endDate:null, eligibleDays:0, metDays:0, budgetTotal:0, countedSpent:0, totalSpent:0, surplus:null, categories:categories.map(category=>({category,amount:0,countedAmount:0}))};
-    const cursor = new Date(`${first}T00:00:00Z`);
-    for (let date=first; date.slice(0,7)===month && date<today; cursor.setUTCDate(cursor.getUTCDate()+1),date=cursor.toISOString().slice(0,10)) {
-      const daily = (await budgets.snapshot(relationshipId,date)).daily;
-      if (!daily) continue;
-      const entries=rows.filter(r=>r.spent_on===date);
-      const spent=entries.filter(r=>daily.categories.includes(r.category)).reduce((sum,r)=>sum+r.amount,0);
-      result.startDate ??= date; result.endDate=date; result.eligibleDays++;
-      result.budgetTotal+=daily.amount; result.countedSpent+=spent;
-      if(spent<=daily.amount) result.metDays++;
-      for(const row of entries) {
-        const category=result.categories.find(c=>c.category===row.category)!;
-        category.amount+=row.amount; result.totalSpent+=row.amount;
-        if(daily.categories.includes(row.category)) category.countedAmount+=row.amount;
+    if (first >= end) return result;
+
+    return db.readSnapshot(async () => {
+      const versions = await budgets.dailyVersions(relationshipId, first, end);
+      if (!versions.length) return result;
+      const start = versions[0].effectiveDate > first ? versions[0].effectiveDate : first;
+      const rows = await db.all(`
+        SELECT spent_on,category,sum(${netAmount})::bigint AS amount
+        FROM expenses
+        WHERE relationship_id=$1 AND spent_on>=$2 AND spent_on<$3 AND deleted_at IS NULL
+        GROUP BY spent_on,category
+        ORDER BY spent_on,category
+      `, relationshipId, start, end) as { spent_on: string; category: Category; amount: number }[];
+      const cursor = new Date(`${start}T00:00:00Z`);
+      let versionIndex = 0, rowIndex = 0;
+      result.startDate = start;
+      for (let date = start; date < end; cursor.setUTCDate(cursor.getUTCDate() + 1), date = cursor.toISOString().slice(0,10)) {
+        while (versions[versionIndex + 1]?.effectiveDate <= date) versionIndex++;
+        const daily = versions[versionIndex];
+        let spent = 0;
+        while (rows[rowIndex]?.spent_on === date) {
+          const row = rows[rowIndex++];
+          const category = result.categories.find(c => c.category === row.category)!;
+          category.amount += row.amount;
+          result.totalSpent += row.amount;
+          if (daily.categories.includes(row.category)) {
+            category.countedAmount += row.amount;
+            spent += row.amount;
+          }
+        }
+        result.endDate = date;
+        result.eligibleDays++;
+        result.budgetTotal += daily.amount;
+        result.countedSpent += spent;
+        if (spent <= daily.amount) result.metDays++;
       }
-    }
-    if(result.eligibleDays) result.surplus=result.budgetTotal-result.countedSpent;
-    return result;
+      result.surplus = result.budgetTotal - result.countedSpent;
+      return result;
+    });
   }
-  async function balances(relationshipId: string, date: string): Promise<Balances> {
+  function balances(relationshipId: string, date: string): Promise<Balances> {
+    return db.readSnapshot(() => readBalances(relationshipId, date));
+  }
+  async function readBalances(relationshipId: string, date: string): Promise<Balances> {
     const budget = await budgets.snapshot(relationshipId, date);
     const rows = await netEntries(relationshipId,date.slice(0,7),budget.startDate);
     const dailySpent = rows.filter(r => r.spent_on === date && budget.daily?.categories.includes(r.category as Category)).reduce((sum,r) => sum+r.amount, 0);
@@ -47,7 +75,7 @@ export function createLedger(db: Database, budgets: ReturnType<typeof createBudg
     return { budget, dailySpent, monthlySpent, dailyCommitted, monthlyCommitted, dailyAvailable: budget.daily ? budget.daily.amount-dailySpent-dailyCommitted : null, monthlyAvailable: budget.monthly ? budget.monthly.amount-monthlySpent-monthlyCommitted : null, dailyRemaining: budget.daily ? budget.daily.amount-dailySpent : null, monthlyRemaining: budget.monthly ? budget.monthly.amount-monthlySpent : null };
   }
   function create(relationshipId: string, userId: string, body: ExpenseInput, approval?: { id: string; amount: number }) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       const existing = await db.one(`${select} WHERE user_id=$1 AND request_id=$2`, userId, body.requestId) as Expense | undefined;
       if (existing) {
         if ((existing.approvalId ?? null) !== (approval?.id ?? null)) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', '请求标识已用于其他消费');
@@ -85,7 +113,7 @@ export function createLedger(db: Database, budgets: ReturnType<typeof createBudg
     return { expense, changes };
   }
   function change(relationshipId: string, userId: string, id: string, kind: 'update' | 'delete' | 'refund', body: ExpenseChangeInput | ExpenseEditInput | RefundInput) {
-    return db.transaction(async () => {
+    return db.transaction(relationshipId, async () => {
       const before = await get(relationshipId, id);
       const input = JSON.stringify(Object.entries(body).sort(([a],[b]) => a.localeCompare(b)));
       const existing = await db.one('SELECT expense_id,kind,input,after_json FROM expense_changes WHERE user_id=$1 AND request_id=$2', userId, body.requestId) as { expense_id: string; kind: string; input: string; after_json: string } | undefined;

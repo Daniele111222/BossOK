@@ -82,22 +82,24 @@ export function createNotifications(db:Database,now:()=>number,sender?:PushSende
   app.get('/api/notification-preferences',{schema:{response:{200:notificationPreferencesSchema}}},async request=>preferences((await identity.member(request)).id));
   app.post<{Body:{pushEnabled:boolean}}>('/api/notification-preferences',{schema:{body:notificationPreferenceBodySchema,response:{200:notificationPreferencesSchema}}},async request=>{
    const actor=await identity.member(request);
-   await db.transaction(async () =>{
+   await db.transaction(actor.relationshipId, async () =>{
     await db.run('INSERT INTO notification_preferences VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET push_enabled=excluded.push_enabled', actor.id, Number(request.body.pushEnabled));
     if(!request.body.pushEnabled) await db.run("UPDATE push_deliveries SET status='skipped' WHERE cid IN (SELECT cid FROM push_devices WHERE user_id=$1) AND status IN ('pending','failed')", actor.id);
    });return preferences(actor.id);
   });
   app.post<{Body:{cid:string;enabled:boolean}}>('/api/push-devices',{schema:{body:deviceBodySchema,response:{200:notificationPreferencesSchema}}},async request=>{
-   return db.transaction(async () => {
-    const session=await identity.session(request),body=request.body;
-    await db.run('DELETE FROM push_devices WHERE expires_at<=$1', now());
+   const actor=await identity.member(request);
+   return db.transaction(actor.relationshipId, async () => {
+    const session=await identity.lockSession(request),body=request.body;
+    await db.run('DELETE FROM push_devices WHERE expires_at<=$1 AND (user_id=$2 OR cid=$3)', now(), actor.id, body.cid);
     const existing=await db.one('SELECT user_id FROM push_devices WHERE cid=$1', body.cid) as {user_id:string}|undefined;
-    if(existing && existing.user_id!==session.actor.id) throw new HttpError(409,'DEVICE_CONFLICT','设备仍绑定其他会话，请先退出原账号');
-    const count=await db.one('SELECT count(*) AS count FROM push_devices WHERE user_id=$1', session.actor.id) as {count:number};
+    if(existing && existing.user_id!==actor.id) throw new HttpError(409,'DEVICE_CONFLICT','设备仍绑定其他会话，请先退出原账号');
+    const count=await db.one('SELECT count(*) AS count FROM push_devices WHERE user_id=$1', actor.id) as {count:number};
     if(!existing && count.count>=10) throw new HttpError(409,'DEVICE_LIMIT','设备登记已达上限，请退出旧设备');
-    await db.run('INSERT INTO push_devices VALUES($1,$2,$3,$4,$5) ON CONFLICT(cid) DO UPDATE SET session_hash=excluded.session_hash,expires_at=excluded.expires_at,enabled=excluded.enabled', body.cid, session.actor.id, session.hash, session.expiresAt, Number(body.enabled));
+    const saved=await db.run('INSERT INTO push_devices VALUES($1,$2,$3,$4,$5) ON CONFLICT(cid) DO UPDATE SET session_hash=excluded.session_hash,expires_at=excluded.expires_at,enabled=excluded.enabled WHERE push_devices.user_id=excluded.user_id', body.cid, actor.id, session.hash, session.expiresAt, Number(body.enabled));
+    if(!saved) throw new HttpError(409,'DEVICE_CONFLICT','设备仍绑定其他会话，请先退出原账号');
     if(!body.enabled) await db.run("UPDATE push_deliveries SET status='skipped' WHERE cid=$1 AND status IN ('pending','failed')", body.cid);
-    return preferences(session.actor.id);
+    return preferences(actor.id);
    });
   });
   app.post('/api/notifications/retry',async request=>{

@@ -14,6 +14,6 @@ try {
   else await resetPassword(db, username, password);
   console.log('账户操作成功');
 } catch {
-  console.error('操作失败：检查账号、角色是否已存在，密码需 10–128 字符');
+  console.error('操作失败：请检查用户名、角色和密码，密码需 10–128 字符');
   process.exitCode = 1;
 } finally { await db.close(); }
