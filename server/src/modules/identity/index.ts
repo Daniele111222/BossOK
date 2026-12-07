@@ -8,6 +8,7 @@ import { HttpError } from '../../http/errors.js';
 
 const scrypt = promisify(derive);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const loginWindowMs = 60_000;
 export function input(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HttpError(400, 'INVALID_REQUEST', '请求格式不正确');
   return value as Record<string, unknown>;
@@ -37,6 +38,9 @@ export async function resetPassword(db: Database, username: string, password: st
   });
 }
 export function createIdentity(db: Database, now = Date.now) {
+  const loginAttempts = new Map<string, number>();
+  let loginWindowEnds = 0;
+
   async function user(id: string): Promise<Identity> {
     const row = await db.one(`SELECT u.id,u.username,u.role,r.id AS "relationshipId" FROM users u
       LEFT JOIN relationships r ON r.approver_id=u.id OR r.applicant_id=u.id WHERE u.id=$1 AND u.role IS NOT NULL`, id) as Identity | undefined;
@@ -56,9 +60,22 @@ export function createIdentity(db: Database, now = Date.now) {
     return actor as Identity & { relationshipId: string };
   }
   async function register(app: FastifyInstance) {
-    app.post('/api/login', { schema: { body: loginBodySchema, response: { 200: loginResponseSchema } } }, async (request) => {
+    app.post('/api/login', { schema: { body: loginBodySchema, response: { 200: loginResponseSchema } } }, async (request, reply) => {
       const body = input(request.body);
       const username = text(body.username, 64), password = text(body.password, 128);
+      const currentTime = now();
+      if (currentTime >= loginWindowEnds) {
+        loginAttempts.clear();
+        loginWindowEnds = currentTime + loginWindowMs;
+      }
+      const ipKey = `ip:${request.ip}`, accountKey = `account:${username}`;
+      const ipAttempts = loginAttempts.get(ipKey) ?? 0, accountAttempts = loginAttempts.get(accountKey) ?? 0;
+      if (ipAttempts >= 30 || accountAttempts >= 5 || loginAttempts.size >= 10_000) {
+        reply.header('Retry-After', Math.ceil((loginWindowEnds - currentTime) / 1000));
+        throw new HttpError(429, 'LOGIN_RATE_LIMITED', '登录尝试过于频繁，请稍后重试');
+      }
+      loginAttempts.set(ipKey, ipAttempts + 1);
+      loginAttempts.set(accountKey, accountAttempts + 1);
       const row = await db.one('SELECT id,password_hash FROM users WHERE username=$1 AND role IS NOT NULL', username) as { id: string; password_hash: string } | undefined;
       const [salt, hash] = row?.password_hash.split(':') ?? ['00000000000000000000000000000000', '00'.repeat(64)];
       const derived = await scrypt(password, salt, 64) as Buffer;

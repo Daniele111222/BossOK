@@ -75,6 +75,8 @@ Caddy 将 HTTP 重定向到 HTTPS，自动申请和续期证书，并将流量�
 
 已有 Nginx 或 Caddy 的服务器可使用基础 Compose 配置，并由现有代理把 HTTPS 请求转发到 `127.0.0.1:3000`，保留 `/api` 路径。
 
+登录限流按来源 IP 和账号独立计数，在一分钟窗口内分别允许 30 次和 5 次尝试。超过限制返回 `429` 和 `Retry-After`。计数保存在服务进程内。经 Nginx 或 Caddy 部署时，在 `server/.env` 的 `TRUSTED_PROXY_IP` 中填写后端实际看到的代理 IP，并让代理设置或追加 `X-Forwarded-For`。没有配置可信代理时，以连接到后端的 IP 计数。
+
 ## 环境变量
 
 可选地复制示例配置：

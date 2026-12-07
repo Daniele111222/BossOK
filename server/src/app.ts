@@ -6,9 +6,10 @@ import { openDatabase } from './infrastructure/database/index.js';
 import { healthModule } from './modules/health/index.js';
 import { registerErrorHandlers } from './http/errors.js';
 
-export async function buildApp(options: { databaseUrl: string; logger?: boolean; now?: () => number; pushGateway?: {url:string;token:string}; pushSender?:PushSender }) {
+export async function buildApp(options: { databaseUrl: string; logger?: boolean; now?: () => number; pushGateway?: {url:string;token:string}; pushSender?:PushSender; trustedProxyIp?: string }) {
   const app = Fastify({
     ajv: { customOptions: { removeAdditional: false } },
+    trustProxy: options.trustedProxyIp ?? false,
     logger: options.logger ? { redact: ['req.headers.authorization', 'req.headers.cookie'] } : false
   });
   const db = await openDatabase(options.databaseUrl);

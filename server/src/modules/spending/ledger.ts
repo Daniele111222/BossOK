@@ -129,21 +129,24 @@ export function createLedger(db: Database, budgets: ReturnType<typeof createBudg
         const firstRefund = await db.one('SELECT min(refunded_on) AS date FROM expense_changes WHERE expense_id=$1 AND refund_amount>0', id) as { date: string | null };
         if (firstRefund.date && edit.spentOn > firstRefund.date) throw new HttpError(400, 'INVALID_DATE', '消费日期不能晚于已有退款日');
         if (edit.amount < before.refunded) throw new HttpError(409, 'REFUND_CONFLICT', '金额不能小于累计退款');
+        const sameDate = before.spentOn === edit.spentOn;
+        const sameApprovalScope = sameDate && before.category === edit.category;
         let approvedAmount = 0;
         if (before.approvalId) {
-          const credits = await db.all('SELECT approval_id,amount FROM approval_credits WHERE expense_id=$1 ORDER BY credit_id', id) as { approval_id: string; amount: number }[];
-          let remaining = before.spentOn === edit.spentOn ? edit.amount : 0;
+          const credits = await db.all(`SELECT c.approval_id,c.amount,a.category FROM approval_credits c
+            JOIN approvals a ON a.id=c.approval_id WHERE c.expense_id=$1 ORDER BY c.credit_id`, id) as { approval_id: string; amount: number; category: Category }[];
+          let remaining = sameApprovalScope ? edit.amount : 0;
           for (const credit of credits) {
-            const kept = Math.min(remaining,credit.amount);
+            const kept = credit.category === edit.category ? Math.min(remaining,credit.amount) : 0;
             await db.run('UPDATE approval_credits SET amount=$1 WHERE approval_id=$2', kept, credit.approval_id); remaining -= kept; approvedAmount += kept;
           }
         }
         const balance = await balances(relationshipId, edit.spentOn), budget = balance.budget;
         const oldNet = before.spentOn.slice(0,7) === edit.spentOn.slice(0,7) && before.budgetApplicable ? before.amount-before.refunded : 0;
-        const oldDaily = before.spentOn === edit.spentOn && budget.daily?.categories.includes(before.category) ? oldNet : 0;
+        const oldDaily = sameDate && budget.daily?.categories.includes(before.category) ? oldNet : 0;
         const net = edit.amount-before.refunded;
         const overspend = (!!budget.daily && !!budget.monthly && ((budget.daily.categories.includes(edit.category) && balance.dailySpent+balance.dailyCommitted-oldDaily+net > budget.daily.amount) || balance.monthlySpent+balance.monthlyCommitted-oldNet+net > budget.monthly.amount));
-        const unapproved = before.approvalId ? (approvedAmount > 0 ? edit.amount > approvedAmount : (before.spentOn === edit.spentOn && before.unapproved) || overspend) : before.unapproved || overspend;
+        const unapproved = before.approvalId ? (approvedAmount > 0 ? edit.amount > approvedAmount : (sameApprovalScope && before.unapproved) || overspend) : before.unapproved || overspend;
         await db.run('UPDATE expenses SET amount=$1,category=$2,spent_on=$3,note=$4,unapproved=$5,version=version+1 WHERE id=$6', edit.amount, edit.category, edit.spentOn, edit.note, Number(unapproved), id);
       } else if (kind === 'delete') {
         if (before.refunded) throw new HttpError(409, 'REFUND_CONFLICT', '有退款的账目不能删除');

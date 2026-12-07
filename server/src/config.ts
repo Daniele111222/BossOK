@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 export function readConfig(env: NodeJS.ProcessEnv) {
   const portText = env.PORT ?? '3000';
   const port = Number(portText);
@@ -10,6 +12,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   if (!databaseUrl || !/^postgres(?:ql)?:\/\//.test(databaseUrl) || !URL.canParse(databaseUrl)) {
     throw new Error('DATABASE_URL 必须是 PostgreSQL 连接地址');
   }
+  const trustedProxyIp = env.TRUSTED_PROXY_IP?.trim();
+  if (trustedProxyIp && !isIP(trustedProxyIp)) throw new Error('TRUSTED_PROXY_IP 必须是反向代理的 IP 地址');
 
   const pushUrl=env.PUSH_GATEWAY_URL?.trim(),pushToken=env.PUSH_GATEWAY_TOKEN?.trim();
   if(!!pushUrl!==!!pushToken) throw new Error('PUSH_GATEWAY_URL 与 PUSH_GATEWAY_TOKEN 需同时配置');
@@ -20,6 +24,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   return {
     host,
     port,
+    ...(trustedProxyIp ? { trustedProxyIp } : {}),
     ...(pushUrl && pushToken ? {pushGateway:{url:pushUrl,token:pushToken}} : {}),
     databaseUrl
   };
