@@ -32,7 +32,8 @@ npm run dev:app
 - 浏览器访问 `http://127.0.0.1:5173`，首页检查服务连接，底部切换五个页面。
 - 健康接口：`GET http://127.0.0.1:3000/api/health`。
 - 正常响应：`{"status":"ok","service":"bossok-api","database":"ok"}`。
-- H5 开发的 `/api` 经 Vite 代理到本地 3000 端口。自定义服务端口时同步调整 `app/vite.config.ts` 的代理。
+- H5 开发的 `/api` 默认经 Vite 代理到本地 3000 端口。连接生产后端时，在仓库根目录运行 `VITE_API_BASE_URL=/api BOSSOK_API_PROXY_TARGET=https://i-do-love.top:8443 npm run dev:app`。`VITE_API_BASE_URL=/api` 让浏览器使用同源请求，代理目标填写协议、域名和端口。
+- 如果 Mac 无法直连公网 `8443`，但能通过 Tailscale 访问同一台服务器，可以同时设置 `BOSSOK_API_PROXY_IPV4=<服务器 Tailscale IPv4>`。代理仍使用生产域名做 HTTPS 证书校验。
 - 服务启动时按文件名依次应用 `server/migrations/postgres/*.sql`。已执行的迁移会被跳过。
 - 迁移依次建立身份、预算和账目表，不写入测试账号或虚构账目；账号通过本机受控命令创建。
 
